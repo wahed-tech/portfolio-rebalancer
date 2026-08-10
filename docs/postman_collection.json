@@ -1,0 +1,237 @@
+{
+  "info": {
+    "name": "Portfolio Rebalancer",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Backend service for managing user portfolios and rebalancing them back to their target allocation after market movement.\n\n**Flow:** create a user with `POST /portfolio`, then simulate the third-party provider reporting market drift with `POST /rebalance`. The service computes the BUY/SELL transactions that restore the target allocation and stores them in Elasticsearch.\n\n**Async:** with Kafka configured (the default in docker compose), `/rebalance` returns `202 Accepted` and a worker applies the event. Without Kafka, the same work runs inline and returns `200` with the transactions in the body.\n\nRun the stack with `docker compose up --build`."
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8080",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "Create portfolio",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "url": {
+          "raw": "{{baseUrl}}/portfolio",
+          "host": ["{{baseUrl}}"],
+          "path": ["portfolio"]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"user_id\": \"1\",\n  \"allocation\": {\n    \"stocks\": 60,\n    \"bonds\": 30,\n    \"gold\": 10\n  }\n}"
+        },
+        "description": "Creates (or replaces) a user's portfolio. `allocation` is the **target**: the percentage split the user wants, which every future rebalance restores. Values must be non-negative and total 100 (±0.01).\n\nPosting again for the same `user_id` replaces the target and resets the current allocation to match it."
+      },
+      "response": [
+        {
+          "name": "201 Created",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/portfolio", "host": ["{{baseUrl}}"], "path": ["portfolio"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"user_id\": \"1\",\n  \"allocation\": {\n    \"stocks\": 60,\n    \"bonds\": 30,\n    \"gold\": 10\n  }\n}"
+            }
+          },
+          "status": "Created",
+          "code": 201,
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "body": "{\n  \"user_id\": \"1\",\n  \"allocation\": {\n    \"bonds\": 30,\n    \"gold\": 10,\n    \"stocks\": 60\n  },\n  \"current_allocation\": {\n    \"bonds\": 30,\n    \"gold\": 10,\n    \"stocks\": 60\n  },\n  \"updated_at\": \"2026-08-04T10:55:40.123Z\"\n}"
+        },
+        {
+          "name": "400 Allocation does not total 100",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/portfolio", "host": ["{{baseUrl}}"], "path": ["portfolio"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"user_id\": \"1\",\n  \"allocation\": {\n    \"stocks\": 60,\n    \"bonds\": 30\n  }\n}"
+            }
+          },
+          "status": "Bad Request",
+          "code": 400,
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "body": "{\n  \"error\": \"allocation must total 100, got 90.00\"\n}"
+        },
+        {
+          "name": "400 Missing user_id",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/portfolio", "host": ["{{baseUrl}}"], "path": ["portfolio"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"allocation\": {\n    \"stocks\": 100\n  }\n}"
+            }
+          },
+          "status": "Bad Request",
+          "code": 400,
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "body": "{\n  \"error\": \"user_id is required\"\n}"
+        },
+        {
+          "name": "400 Negative allocation",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/portfolio", "host": ["{{baseUrl}}"], "path": ["portfolio"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"user_id\": \"1\",\n  \"allocation\": {\n    \"stocks\": 110,\n    \"bonds\": -10\n  }\n}"
+            }
+          },
+          "status": "Bad Request",
+          "code": 400,
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "body": "{\n  \"error\": \"allocation for \\\"bonds\\\" must not be negative, got -10\"\n}"
+        }
+      ]
+    },
+    {
+      "name": "Rebalance portfolio",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "url": {
+          "raw": "{{baseUrl}}/rebalance",
+          "host": ["{{baseUrl}}"],
+          "path": ["rebalance"]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"user_id\": \"1\",\n  \"new_allocation\": {\n    \"stocks\": 70,\n    \"bonds\": 20,\n    \"gold\": 10\n  }\n}"
+        },
+        "description": "Accepts a market-drifted allocation from the third-party provider. `new_allocation` is where the market has moved the portfolio; the service computes the BUY/SELL transactions that restore the stored target.\n\nFor the example user (target 60/30/10) drifted to 70/20/10, the result is SELL 10% stocks, BUY 10% bonds.\n\n**With Kafka (docker compose default):** returns `202 Accepted` with an `event_id`; a worker applies the event with retries. Verify the outcome in Elasticsearch:\n```\ncurl 'localhost:9200/rebalance_transactions/_search?q=user_id:1&pretty'\n```\n\n**Without Kafka** (`KAFKA_BROKER` unset): processed inline, returns `200` with the transactions in the body.\n\nSame-user events are processed in order. Replaying an event (provider retry) does not duplicate transactions."
+      },
+      "response": [
+        {
+          "name": "202 Accepted (async, Kafka configured)",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/rebalance", "host": ["{{baseUrl}}"], "path": ["rebalance"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"user_id\": \"1\",\n  \"new_allocation\": {\n    \"stocks\": 70,\n    \"bonds\": 20,\n    \"gold\": 10\n  }\n}"
+            }
+          },
+          "status": "Accepted",
+          "code": 202,
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "body": "{\n  \"event_id\": \"34f6b70204c0e691ebb786e39a25981e\",\n  \"status\": \"queued\",\n  \"user_id\": \"1\"\n}"
+        },
+        {
+          "name": "200 OK (inline, no Kafka)",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/rebalance", "host": ["{{baseUrl}}"], "path": ["rebalance"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"user_id\": \"1\",\n  \"new_allocation\": {\n    \"stocks\": 70,\n    \"bonds\": 20,\n    \"gold\": 10\n  }\n}"
+            }
+          },
+          "status": "OK",
+          "code": 200,
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "body": "{\n  \"event_id\": \"09de3a78a59623f903b6034915392889\",\n  \"status\": \"processed\",\n  \"user_id\": \"1\",\n  \"transactions\": [\n    {\n      \"event_id\": \"09de3a78a59623f903b6034915392889\",\n      \"user_id\": \"1\",\n      \"action\": \"BUY\",\n      \"asset\": \"bonds\",\n      \"rebalance_percent\": 10,\n      \"created_at\": \"2026-08-04T10:56:12.000Z\"\n    },\n    {\n      \"event_id\": \"09de3a78a59623f903b6034915392889\",\n      \"user_id\": \"1\",\n      \"action\": \"SELL\",\n      \"asset\": \"stocks\",\n      \"rebalance_percent\": 10,\n      \"created_at\": \"2026-08-04T10:56:12.000Z\"\n    }\n  ]\n}"
+        },
+        {
+          "name": "400 Invalid allocation",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/rebalance", "host": ["{{baseUrl}}"], "path": ["rebalance"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"user_id\": \"1\",\n  \"new_allocation\": {\n    \"stocks\": 70,\n    \"bonds\": 20\n  }\n}"
+            }
+          },
+          "status": "Bad Request",
+          "code": 400,
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "body": "{\n  \"error\": \"allocation must total 100, got 90.00\"\n}"
+        },
+        {
+          "name": "404 Unknown user (inline mode only)",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/rebalance", "host": ["{{baseUrl}}"], "path": ["rebalance"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"user_id\": \"ghost\",\n  \"new_allocation\": {\n    \"stocks\": 100\n  }\n}"
+            }
+          },
+          "status": "Not Found",
+          "code": 404,
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "body": "{\n  \"error\": \"portfolio not found for user ghost\"\n}"
+        },
+        {
+          "name": "503 Queue unavailable",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/rebalance", "host": ["{{baseUrl}}"], "path": ["rebalance"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"user_id\": \"1\",\n  \"new_allocation\": {\n    \"stocks\": 70,\n    \"bonds\": 20,\n    \"gold\": 10\n  }\n}"
+            }
+          },
+          "status": "Service Unavailable",
+          "code": 503,
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "body": "{\n  \"error\": \"failed to queue rebalance\"\n}"
+        }
+      ]
+    },
+    {
+      "name": "Health check",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/health",
+          "host": ["{{baseUrl}}"],
+          "path": ["health"]
+        },
+        "description": "Reports whether the service can reach its dependencies. `kafka` is `true` when the async pipeline is configured, `false` when running in inline mode."
+      },
+      "response": [
+        {
+          "name": "200 OK",
+          "originalRequest": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/health", "host": ["{{baseUrl}}"], "path": ["health"] }
+          },
+          "status": "OK",
+          "code": 200,
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "body": "{\n  \"elasticsearch\": \"ok\",\n  \"kafka\": true,\n  \"status\": \"ok\"\n}"
+        },
+        {
+          "name": "503 Degraded",
+          "originalRequest": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/health", "host": ["{{baseUrl}}"], "path": ["health"] }
+          },
+          "status": "Service Unavailable",
+          "code": 503,
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "body": "{\n  \"elasticsearch\": \"dial tcp: connection refused\",\n  \"kafka\": true,\n  \"status\": \"degraded\"\n}"
+        }
+      ]
+    }
+  ]
+}

@@ -1,93 +1,149 @@
+// Package kafka is the async transport for rebalance events: the API hands a
+// message off here and returns immediately, and a worker applies it later with
+// retries and a dead-letter topic behind it.
 package kafka
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
-	"os"
+	"net"
+	"strconv"
 	"time"
 
-	"github.com/segmentio/kafka-go"
+	kafkago "github.com/segmentio/kafka-go"
 )
 
-var writer *kafka.Writer
+// partitions is what caps consumer parallelism: ordering is guaranteed per
+// partition, and messages are keyed by user, so this is the number of workers
+// that can process distinct users concurrently.
+const partitions = 3
 
-// InitKafka initializes kafka connection
-func InitKafka() error {
-	kafkaBroker := os.Getenv("KAFKA_BROKER")
-	topic := os.Getenv("KAFKA_TOPIC")
+// ErrPermanent marks a message that will never succeed no matter how often it
+// is retried (malformed payload, unknown user). Handlers wrap their error with
+// it to send the message straight to the dead-letter topic.
+var ErrPermanent = errors.New("permanent failure")
 
-	if kafkaBroker == "" || topic == "" {
-		return nil // skip if env not set
-	}
+var (
+	writer    *kafkago.Writer
+	dlqWriter *kafkago.Writer
+)
 
-	writer = &kafka.Writer{
-		Addr:     kafka.TCP(kafkaBroker),
-		Topic:    topic,
-		Balancer: &kafka.LeastBytes{},
-	}
+// Enabled reports whether the async path is wired up. When it is not, callers
+// fall back to processing inline.
+func Enabled() bool { return writer != nil }
 
-	// Retry logic to check Kafka availability
-	for i := 0; i < 10; i++ {
-		err := writer.WriteMessages(context.Background(), kafka.Message{
-			Value: []byte("ping"),
-		})
+// Init verifies the broker is reachable, creates the topics, and opens the
+// writers. Unlike a naive readiness check it never publishes a probe message,
+// so nothing bogus ever lands in the topic consumers read.
+func Init(ctx context.Context, broker, topic, dlqTopic string) error {
+	const attempts = 10
+	for i := 1; ; i++ {
+		err := createTopics(ctx, broker, topic, dlqTopic)
 		if err == nil {
-			log.Println("Kafka is ready")
-			return nil
+			break
 		}
-		log.Println("Waiting for Kafka to be ready...")
-		time.Sleep(2 * time.Second)
+		if i == attempts {
+			return fmt.Errorf("connect to kafka after %d attempts: %w", attempts, err)
+		}
+		log.Printf("kafka not ready (%d/%d): %v", i, attempts, err)
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
 	}
 
+	writer = newWriter(broker, topic)
+	dlqWriter = newWriter(broker, dlqTopic)
+	log.Printf("kafka ready (topic=%s dlq=%s)", topic, dlqTopic)
 	return nil
 }
 
-func PublishMessage(ctx context.Context, payload []byte) error {
+func newWriter(broker, topic string) *kafkago.Writer {
+	return &kafkago.Writer{
+		Addr:  kafkago.TCP(broker),
+		Topic: topic,
+		// Hash on the message key so every event for a user lands on the same
+		// partition, and therefore on one consumer, in order. That is what stops
+		// two concurrent rebalances for the same user racing each other in
+		// Elasticsearch, without any locking.
+		Balancer:     &kafkago.Hash{},
+		RequiredAcks: kafkago.RequireAll,
+		Async:        false,
+	}
+}
+
+func createTopics(ctx context.Context, broker string, topics ...string) error {
+	conn, err := kafkago.DialContext(ctx, "tcp", broker)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	controller, err := conn.Controller()
+	if err != nil {
+		return err
+	}
+
+	controllerConn, err := kafkago.DialContext(ctx, "tcp",
+		net.JoinHostPort(controller.Host, strconv.Itoa(controller.Port)))
+	if err != nil {
+		return err
+	}
+	defer controllerConn.Close()
+
+	configs := make([]kafkago.TopicConfig, 0, len(topics))
+	for _, topic := range topics {
+		configs = append(configs, kafkago.TopicConfig{
+			Topic:             topic,
+			NumPartitions:     partitions,
+			ReplicationFactor: 1,
+		})
+	}
+	// CreateTopics is idempotent; existing topics are left alone.
+	return controllerConn.CreateTopics(configs...)
+}
+
+// Publish sends a message keyed for per-user ordering.
+func Publish(ctx context.Context, key string, payload []byte) error {
 	if writer == nil {
-		log.Println("Kafka writer is nil; skipping message publish")
-		return fmt.Errorf("kafka writer not initialized")
+		return errors.New("kafka writer not initialized")
 	}
-
-	msg := kafka.Message{
+	return writer.WriteMessages(ctx, kafkago.Message{
+		Key:   []byte(key),
 		Value: payload,
-	}
-
-	return writer.WriteMessages(ctx, msg)
+	})
 }
 
-func ConsumeMessage(ctx context.Context, handler func(kafka.Message)) error {
-	kafkaBroker := os.Getenv("KAFKA_BROKER")
-	topic := os.Getenv("KAFKA_TOPIC")
-
-	if kafkaBroker == "" || topic == "" {
-		log.Println("Kafka consumer config not set; skipping consumer start.")
-		return nil
+// publishDLQ parks a message that could not be processed, tagging it with the
+// reason so it can be inspected or replayed later.
+func publishDLQ(ctx context.Context, msg kafkago.Message, reason string) error {
+	if dlqWriter == nil {
+		return errors.New("kafka dlq writer not initialized")
 	}
-
-	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers:   []string{kafkaBroker},
-		Topic:     topic,
-		Partition: 0,
-		MinBytes:  10e3, // 10KB
-		MaxBytes:  10e6, // 10MB
+	return dlqWriter.WriteMessages(ctx, kafkago.Message{
+		Key:   msg.Key,
+		Value: msg.Value,
+		Headers: []kafkago.Header{
+			{Key: "error", Value: []byte(reason)},
+			{Key: "origin_topic", Value: []byte(msg.Topic)},
+			{Key: "origin_offset", Value: []byte(strconv.FormatInt(msg.Offset, 10))},
+		},
 	})
+}
 
-	reader.SetOffset(kafka.FirstOffset)
-
-	go func() {
-		defer reader.Close()
-		for {
-			msg, err := reader.ReadMessage(ctx)
-			if err != nil {
-				log.Printf("Kafka read error: %v\n", err)
-				continue
+// Close flushes and shuts the writers down.
+func Close() error {
+	var errs []error
+	for _, w := range []*kafkago.Writer{writer, dlqWriter} {
+		if w != nil {
+			if err := w.Close(); err != nil {
+				errs = append(errs, err)
 			}
-
-			handler(msg)
 		}
-	}()
-
-	log.Println("Kafka consumer started")
-	return nil
+	}
+	return errors.Join(errs...)
 }

@@ -1,99 +1,126 @@
 # Portfolio Rebalancer
 
-This is a take-home assignment to build backend APIs for managing and rebalancing user portfolios.
+Backend service for managing user portfolios and rebalancing them back to their
+target allocation after market movement.
 
+- `POST /portfolio` - create a user with their target allocation
+- `POST /rebalance` - accept a market-drifted allocation from a third-party
+  provider and work out the trades that restore the target
+- `GET /health` - dependency check
 
-## Tech Stack
+Built with Go's standard library `net/http`, Elasticsearch for storage, and
+Kafka for the async rebalance pipeline.
 
-- Go
-- Elasticsearch (Feel free to use any other database or an in-memory alternative)
-- Kafka (Feel free to use any other messaging system if needed)
-- Docker
+## Running
 
+```sh
+docker compose up --build
+```
 
-## Running the Project
+The API is on `:8080`, Elasticsearch on `:9200`. Kafka is reachable on the
+compose network only, so use `docker compose exec kafka ...` for its CLI tools.
+
+Run the tests with:
+
+```sh
+go test ./...              # everything
+go test -cover ./...       # with coverage
+go test ./internal/services -run TestCalculateRebalance -v
+```
+
+The tests need no Docker, no broker, and no Elasticsearch.
+
+A Postman collection with request/response examples for every endpoint is in
+[`docs/postman_collection.json`](docs/postman_collection.json). Import it and
+run against the compose stack.
+
+## Walkthrough
+
+```sh
+# 1. Create a user whose target is 60% stocks, 30% bonds, 10% gold.
+curl -X POST localhost:8080/portfolio \
+  -d '{"user_id":"1","allocation":{"stocks":60,"bonds":30,"gold":10}}'
+
+# 2. The market moves. The provider reports the portfolio now sits at 70/20/10.
+curl -X POST localhost:8080/rebalance \
+  -d '{"user_id":"1","new_allocation":{"stocks":70,"bonds":20,"gold":10}}'
+# {"event_id":"34f6b702...","status":"queued","user_id":"1"}
+
+# 3. The worker restores the target: sell 10% stocks, buy 10% bonds.
+curl 'localhost:9200/rebalance_transactions/_search?q=user_id:1&pretty'
+```
+
+```json
+{ "user_id": "1", "action": "SELL", "asset": "stocks", "rebalance_percent": 10 }
+{ "user_id": "1", "action": "BUY",  "asset": "bonds",  "rebalance_percent": 10 }
+```
+
+The stored portfolio keeps both views: the target it must return to, and where
+the market has pushed it.
+
+```sh
+curl 'localhost:9200/portfolios/_doc/1?pretty'
+```
+
+```json
+{
+  "user_id": "1",
+  "allocation":         { "stocks": 60, "bonds": 30, "gold": 10 },
+  "current_allocation": { "stocks": 70, "bonds": 20, "gold": 10 },
+  "updated_at": "2026-08-04T10:55:55Z"
+}
+```
+
+## How a rebalance flows
 
 ```
-docker compose build
-docker compose up
+POST /rebalance
+      │
+      ├─ validate ─── 400 on bad input, before anything else is touched
+      │
+      ├─ publish to Kafka, keyed by user_id ──► 202 Accepted
+      │
+      ▼
+ consumer group "rebalance-workers"
+      │
+      ├─ decode ─── malformed or unknown user ──► dead-letter topic
+      │
+      ├─ read target allocation from Elasticsearch
+      ├─ diff against the reported allocation ──► BUY / SELL transactions
+      ├─ bulk-write transactions
+      ├─ update current_allocation
+      │
+      └─ commit offset (only now)
 ```
 
+## Architecture
 
-## Models
+```
+cmd/api            wiring: config, dependency init, routes, graceful shutdown
+internal/config    all environment variables read in one place
+internal/handlers  HTTP: decode, validate, respond
+internal/services  rebalance arithmetic and the processing pipeline
+internal/worker    Kafka payload to domain call, and which errors are retryable
+internal/kafka     producer, consumer group, retry and dead-letter handling
+internal/storage   Elasticsearch client, index mappings, queries
+internal/models    types and validation
+```
 
-- Portfolio 
-        - `UserID` field is a unique user identifier in our system
-        - `Allocation` field represents the percentage of the user's total portfolio or cash distribution across different asset classes. 
-            Eg: {"stocks": 60, "bonds": 30, "gold": 10}.
-            Note: This means 60% of the user's portfolio is allocated to stocks, 30% to bonds, and 10% to gold
-            
-- UpdatedPortfolio 
-        - `UserID` is the user's unique ID
-        - `NewAllocation` is the new allocation of user portfolio in %.
+`internal/services` holds the domain logic and depends on no HTTP and no Kafka,
+so the arithmetic is testable in isolation.
 
-- RebalanceTransaction
-        - `userID` is the user's unique ID
-        - `Action` is the type of transaction (BUY/SELL)
-        - `Asset` is the type of user asset to be transferred (eg: stocks, bonds, gold etc.)
-        - `RebalancePercent` is the percentage of the asset transferred
+## Configuration
 
-- Feel free to edit/add models
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `8080` | HTTP listen port |
+| `ELASTICSEARCH_URL` | `http://localhost:9200` | Elasticsearch endpoint |
+| `KAFKA_BROKER` | *(unset)* | Broker address |
+| `KAFKA_TOPIC` | *(unset)* | Rebalance topic |
+| `KAFKA_DLQ_TOPIC` | `<topic>.dlq` | Dead-letter topic |
+| `KAFKA_GROUP_ID` | `rebalance-workers` | Consumer group |
 
-
-## APIs
-- /portfolio : This takes in userId and current user allocation. This will api will be used to create users in our system along with their portfolio allocation.
-
-- /rebalance : This is the API that simulates a third-party provider, which calculates a user's portfolio allocation based on market changes and returns an updated allocation. For the current task, we will manually call this API to mock the third-party interaction.
-
-
-- Feel free to edit/add APIs
-
-
-## TODO
-
-- Complete the `/portfolio` API
-    - Accept a new user's portfolio details via a POST request.
-    - Persist the portfolio in Elasticsearch.
-
-- Complete the `/rebalance` API
-    - Accept a user's updated portfolio based on market conditions via a POST request.
-    - Maintain the user's original allocation percentages for reference.
-    - Calculate the transactions needed to rebalance the user's current portfolio allocation percentage back to their original allocation percentage.
-    - Save the RebalanceTransaction in Elasticsearch.
-
-- Assuming we could get multiple rebalance api calls from the provider, we need to ensure our system can handle load and is fault tolerant(could be supported by adding queue and retries).
-
-- Write a README
-
-- Feel free to add further capabilities.
-
-
-## Example
-
-- `/portfolio` API creates a user with ID = 1 and Allocation = {"stocks": 60, "bonds": 30, "gold": 10}
-    Note: here the allocation is 60% stocks, 30% bonds and 10% gold
-
-- `/rebalance` API is called with inputs
-    ID = 1
-    NewAllocation = {"stocks": 70, "bonds": 20, "gold": 10}
-    [This is how much the user's portfolio has moved due to market conditions]
-
-- We need to calculate and save the RebalanceTransaction to maintain 60% stocks, 30% bonds and 10% gold.
-
-    Transaction 1: 
-            UserID = "1"
-	        Sell 10% of stocks
-
-    Transaction 2: 
-            UserID = "1"
-	        Buy 10% of bonds
-
-
-## Evaluation Criteria
-
-- Code quality and structure
-- Logical correctness
-- Fault tolerance
-- Extensibility and Scalablility
-- Test coverage
-- Optional: Error handling and edge cases.
+With no broker configured, `/rebalance` processes inline and returns `200` with
+the transactions in the body instead of `202`. That keeps `go run ./cmd/api`
+against a bare Elasticsearch usable for local work, and is the only behavioural
+difference between the two modes.
