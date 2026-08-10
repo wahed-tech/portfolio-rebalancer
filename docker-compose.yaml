@@ -1,41 +1,69 @@
-version: '3.8'
-
 services:
   api:
     build: .
-    container_name: portfolio_rebalancer
+    # No container_name: that would pin the service to a single container and block
+    # `docker compose up --scale api=3`. Replicas share the durable NATS consumer, so
+    # scaling out needs no other change.
+    # Fixed, so the API is always on localhost:8080. To run several replicas, drop this
+    # publish and put them behind a load balancer — which is what you would do in
+    # production anyway, rather than mapping N replicas onto N host ports:
+    #   docker compose up -d --scale api=3
     ports:
       - "8080:8080"
+    environment:
+      - APP_PORT=8080
+      - POSTGRES_DSN=postgres://postgres:postgres@postgres:5432/portfolio_rebalancer?sslmode=disable
+      - NATS_URL=nats://nats:4222
+    # Wait for the dependencies to report healthy rather than merely started —
+    # otherwise the API races Postgres' first-boot initialisation and dies on
+    # "connection refused" the first time anyone runs `docker compose up`.
     depends_on:
-      - elasticsearch
-      - kafka
-    environment:
-      - KAFKA_BROKER=kafka:9092
-      - KAFKA_TOPIC=rebalance
-      - ELASTICSEARCH_URL=http://elasticsearch:9200
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
 
-  elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.5.0
-    container_name: elasticsearch
+  postgres:
+    image: postgres:16-alpine
+    container_name: portfolio_postgres
     environment:
-      - discovery.type=single-node
-      - xpack.security.enabled=false
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=portfolio_rebalancer
+    # Published on 5433 rather than the default 5432, because a developer machine very
+    # often already has a Postgres on 5432. Nothing inside the compose network cares —
+    # the API connects to postgres:5432 — and it keeps `make test-integration` from
+    # ever pointing at somebody's real local database.
     ports:
-      - "9200:9200"
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d portfolio_rebalancer"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-  zookeeper:
-    image: bitnami/zookeeper:3.8
-    environment:
-      - ALLOW_ANONYMOUS_LOGIN=yes
-
-  kafka:
-    image: bitnami/kafka:3.4
+  nats:
+    image: nats:2.10-alpine
+    container_name: portfolio_nats
+    # -js turns on JetStream (persistent streams); -m exposes the monitoring
+    # endpoint we healthcheck against.
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    # Published on 4223/8223 for the same reason Postgres uses 5433: a developer machine
+    # often already runs a NATS server on the default port. Nothing inside the compose
+    # network is affected — the API connects to nats:4222.
     ports:
-      - "9092:9092"
-    environment:
-      - KAFKA_BROKER_ID=1
-      - KAFKA_CFG_ZOOKEEPER_CONNECT=zookeeper:2181
-      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
-      - ALLOW_PLAINTEXT_LISTENER=yes
-    depends_on:
-      - zookeeper
+      - "4223:4222"
+      - "8223:8222"
+    volumes:
+      - nats_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://localhost:8222/healthz | grep -q ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres_data:
+  nats_data:

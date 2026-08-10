@@ -1,57 +1,57 @@
+// Package handlers holds the HTTP layer. Handlers decode, delegate to a service, and
+// encode — any decision worth testing lives in internal/services instead.
 package handlers
 
 import (
-	"encoding/json"
-	"log"
+	"log/slog"
 	"net/http"
+
+	"portfolio-rebalancer/internal/httpx"
 	"portfolio-rebalancer/internal/models"
+	"portfolio-rebalancer/internal/services"
 )
 
-// HandlePortfolio handles new portfolio creation requests (feel free to update the request parameter/model)
-// Sample Request (POST /portfolio):
-//
-//	{
-//	    "user_id": "1",
-//	    "allocation": {"stocks": 60, "bonds": 30, "gold": 10}
-//	}
-func HandlePortfolio(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	var p models.Portfolio
-	err := json.NewDecoder(r.Body).Decode(&p)
-	if err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-
-	// TODO: Add Logic here
-
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(p)
+type PortfolioHandler struct {
+	portfolios *services.PortfolioService
+	log        *slog.Logger
 }
 
-// HandleRebalance handles portfolio rebalance requests from 3rd party provider (feel free to update the request parameter/model)
-// Sample Request (POST /rebalance):
+func NewPortfolioHandler(portfolios *services.PortfolioService, log *slog.Logger) *PortfolioHandler {
+	return &PortfolioHandler{portfolios: portfolios, log: log}
+}
+
+// CreatePortfolio registers a user and the allocation they want to hold.
 //
-//	{
-//	    "user_id": "1",
-//	    "new_allocation": {"stocks": 70, "bonds": 20, "gold": 10}
-//	}
-func HandleRebalance(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+//	POST /portfolio
+//	{"user_id": "1", "allocation": {"stocks": 60, "bonds": 30, "gold": 10}}
+//
+// The allocation stored here is the target every later rebalance restores.
+func (h *PortfolioHandler) CreatePortfolio(w http.ResponseWriter, r *http.Request) {
+	var portfolio models.Portfolio
+	if err := httpx.DecodeJSON(w, r, &portfolio); err != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 
-	var req models.UpdatedPortfolio
-	json.NewDecoder(r.Body).Decode(&req)
+	if err := h.portfolios.Create(r.Context(), &portfolio); err != nil {
+		httpx.RespondError(w, r, h.log, "create portfolio", err)
+		return
+	}
 
-	log.Println("HandleRebalance==", req)
+	httpx.JSON(w, http.StatusCreated, portfolio)
+}
 
-	// TODO: Add Logic here
+// GetPortfolio returns a user's target allocation.
+//
+//	GET /portfolio/{user_id}
+func (h *PortfolioHandler) GetPortfolio(w http.ResponseWriter, r *http.Request) {
+	userID := r.PathValue("user_id")
 
-	w.WriteHeader(http.StatusOK)
+	portfolio, err := h.portfolios.Get(r.Context(), userID)
+	if err != nil {
+		httpx.RespondError(w, r, h.log, "get portfolio", err)
+		return
+	}
+
+	httpx.JSON(w, http.StatusOK, portfolio)
 }
